@@ -38,15 +38,11 @@ if ! grep -q "^vm.swappiness=" /etc/sysctl.conf; then
   echo "vm.swappiness=10" >> /etc/sysctl.conf
 fi
 
-echo "[2/7] Installing minimal TeX Live (pdflatex) + security tools..."
+echo "[2/7] Installing complete TeX Live suite (pdflatex + all packages/fonts) + security tools..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
-  texlive-latex-base \
-  texlive-latex-recommended \
-  texlive-fonts-recommended \
-  texlive-fonts-extra \
-  texlive-latex-extra \
+  texlive-full \
   curl \
   ca-certificates \
   ufw \
