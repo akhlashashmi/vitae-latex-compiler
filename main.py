@@ -16,6 +16,8 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import io
+import json
+import logging
 import os
 import shutil
 import tarfile
@@ -24,6 +26,9 @@ import time
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger("vitae-latex-compiler")
 
 COMPILER_SECRET = os.environ.get("LATEX_COMPILER_SECRET", "").strip()
 ALLOW_INSECURE_LOCAL = os.environ.get("ALLOW_INSECURE_LOCAL", "0") == "1"
@@ -36,8 +41,13 @@ MAX_CACHE_ENTRIES = max(0, int(os.environ.get("MAX_CACHE_ENTRIES", "20")))
 MAX_CACHE_PDF_BYTES = 2 * 1024 * 1024
 MAX_LATEX_BYTES = int(os.environ.get("MAX_LATEX_BYTES", str(512 * 1024)))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
+MAX_TAR_ENTRIES = 100
 
-DEFAULT_TEMP_ROOT = "/dev/shm/vitae-tex" if os.path.isdir("/dev/shm") else os.path.join(tempfile.gettempdir(), "vitae-tex")
+DEFAULT_TEMP_ROOT = (
+    "/dev/shm/vitae-tex"
+    if os.path.isdir("/dev/shm")
+    else os.path.join(tempfile.gettempdir(), "vitae-tex")
+)
 TEMP_ROOT = os.environ.get("TEMP_ROOT", DEFAULT_TEMP_ROOT)
 os.makedirs(TEMP_ROOT, exist_ok=True)
 
@@ -61,6 +71,21 @@ class CompileTimeoutError(Exception):
     pass
 
 
+class CompilerUnavailableError(Exception):
+    pass
+
+
+def _log_event(level: str, event: str, **fields: object) -> None:
+    payload = {"level": level, "event": event, **fields}
+    msg = json.dumps(payload, default=str)
+    if level == "error":
+        logger.error(msg)
+    elif level == "warn":
+        logger.warning(msg)
+    else:
+        logger.info(msg)
+
+
 def _verify_secret(request: Request) -> None:
     if not COMPILER_SECRET:
         if ALLOW_INSECURE_LOCAL:
@@ -68,7 +93,10 @@ def _verify_secret(request: Request) -> None:
         raise HTTPException(status_code=503, detail="Compiler secret is not configured.")
 
     provided = request.headers.get("x-compiler-secret", "")
-    if not provided or not hmac.compare_digest(provided.encode("utf-8"), COMPILER_SECRET.encode("utf-8")):
+    if not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), COMPILER_SECRET.encode("utf-8")
+    ):
+        _log_event("warn", "unauthorized_request", path=request.url.path)
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -92,8 +120,10 @@ def _extract_tex_from_tar_bytes(raw: bytes, target: str = "main.tex") -> Optiona
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
             fallback_tex: Optional[str] = None
-            for member in tf.getmembers():
-                if not member.isfile() or member.size > MAX_LATEX_BYTES:
+            for idx, member in enumerate(tf.getmembers()):
+                if idx >= MAX_TAR_ENTRIES:
+                    break
+                if not member.isfile() or member.size < 0 or member.size > MAX_LATEX_BYTES:
                     continue
                 name = os.path.basename(member.name)
                 if name == target or name.endswith(".tex"):
@@ -111,14 +141,24 @@ def _extract_tex_from_tar_bytes(raw: bytes, target: str = "main.tex") -> Optiona
 
 
 async def _extract_latex_source(request: Request, target: str = "main.tex") -> str:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_UPLOAD_BYTES + 65_536:
+                raise HTTPException(status_code=413, detail="Payload exceeds maximum upload limit.")
+        except ValueError:
+            pass
+
     content_type = (request.headers.get("content-type") or "").lower()
     raw_payload: Optional[bytes] = None
 
     if "multipart/form-data" in content_type:
-        form = await request.form()
+        try:
+            form = await request.form()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Malformed multipart/form-data payload.")
         upload = form.get("file") or form.get("tex")
         if upload is None:
-            # Check first UploadFile-like entry in form
             for value in form.values():
                 if hasattr(value, "read"):
                     upload = value
@@ -144,7 +184,10 @@ async def _extract_latex_source(request: Request, target: str = "main.tex") -> s
     if len(tex_source.encode("utf-8")) > MAX_LATEX_BYTES:
         raise HTTPException(status_code=400, detail="LaTeX source exceeds maximum length.")
     if "\\documentclass" not in tex_source:
-        raise HTTPException(status_code=400, detail="Missing or invalid LaTeX document (\\documentclass required).")
+        raise HTTPException(
+            status_code=400,
+            detail="Missing or invalid LaTeX document (\\documentclass required).",
+        )
 
     return tex_source
 
@@ -164,22 +207,27 @@ async def _run_pdflatex(latex_source: str) -> bytes:
         env["openin_any"] = "p"
         env["openout_any"] = "p"
 
-        proc = await asyncio.create_subprocess_exec(
-            "pdflatex",
-            "-no-shell-escape",
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            "-output-directory",
-            job_dir,
-            tex_path,
-            cwd=job_dir,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "pdflatex",
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-output-directory",
+                job_dir,
+                tex_path,
+                cwd=job_dir,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            raise CompilerUnavailableError("pdflatex binary is not installed on this host.")
 
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=COMPILE_TIMEOUT_S)
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=COMPILE_TIMEOUT_S
+            )
         except asyncio.TimeoutError:
             try:
                 proc.kill()
@@ -194,7 +242,9 @@ async def _run_pdflatex(latex_source: str) -> bytes:
                 with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
                     log_text = lf.read()
             if not log_text:
-                log_text = (stderr_b or b"").decode("utf-8", errors="replace") or (stdout_b or b"").decode("utf-8", errors="replace")
+                log_text = (stderr_b or b"").decode("utf-8", errors="replace") or (
+                    stdout_b or b""
+                ).decode("utf-8", errors="replace")
             raise CompileSyntaxError(log_text[-3500:] if len(log_text) > 3500 else log_text)
 
         with open(pdf_path, "rb") as pf:
@@ -224,6 +274,7 @@ async def _compile_with_queue(latex_source: str) -> tuple[bytes, int, str]:
         return pdf_bytes, int((time.monotonic() - start) * 1000), "HIT-INFLIGHT"
 
     if waiting_requests >= MAX_WAITING_REQUESTS:
+        _log_event("warn", "queue_full", waiting=waiting_requests, active=active_compiles)
         raise HTTPException(
             status_code=503,
             detail="Compiler queue is full. Please retry or use fallback.",
@@ -232,6 +283,8 @@ async def _compile_with_queue(latex_source: str) -> tuple[bytes, int, str]:
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[bytes] = loop.create_future()
+    # Prevent "Future exception was never retrieved" if no follower attaches
+    fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
     in_flight[latex_hash] = fut
 
     acquired = False
@@ -241,6 +294,7 @@ async def _compile_with_queue(latex_source: str) -> tuple[bytes, int, str]:
             await asyncio.wait_for(compile_semaphore.acquire(), timeout=QUEUE_WAIT_TIMEOUT_S)
             acquired = True
         except asyncio.TimeoutError:
+            _log_event("warn", "queue_timeout", waiting=waiting_requests, active=active_compiles)
             raise HTTPException(
                 status_code=503,
                 detail="Compiler queue wait timeout exceeded.",
@@ -257,8 +311,9 @@ async def _compile_with_queue(latex_source: str) -> tuple[bytes, int, str]:
         _set_cached_pdf(latex_hash, pdf_bytes)
         if not fut.done():
             fut.set_result(pdf_bytes)
+        _log_event("info", "compile_ok", hash=latex_hash[:12], durationMs=duration_ms)
         return pdf_bytes, duration_ms, "MISS"
-    except Exception as exc:
+    except BaseException as exc:
         if not fut.done():
             fut.set_exception(exc)
         raise
@@ -275,6 +330,7 @@ def _pdf_response(pdf_bytes: bytes, duration_ms: int, cache_status: str) -> Resp
         media_type="application/pdf",
         headers={
             "Content-Disposition": 'inline; filename="resume.pdf"',
+            "X-Content-Type-Options": "nosniff",
             "X-Compile-Duration-Ms": str(duration_ms),
             "X-Compile-Cache": cache_status,
         },
@@ -295,27 +351,44 @@ async def health() -> dict:
     }
 
 
-@app.post("/data")
-async def compile_data(request: Request, target: str = "main.tex") -> Response:
-    _verify_secret(request)
-    latex_source = await _extract_latex_source(request, target=os.path.basename(target) or "main.tex")
+async def _handle_compile(latex_source: str) -> Response:
     try:
         pdf_bytes, duration_ms, cache_status = await _compile_with_queue(latex_source)
         return _pdf_response(pdf_bytes, duration_ms, cache_status)
     except CompileSyntaxError as exc:
-        return Response(content=exc.log or "LaTeX compilation failed.", status_code=422, media_type="text/plain")
+        return Response(
+            content=exc.log or "LaTeX compilation failed.",
+            status_code=422,
+            media_type="text/plain",
+            headers={"Cache-Control": "no-store"},
+        )
     except CompileTimeoutError as exc:
-        return Response(content=str(exc), status_code=504, media_type="text/plain")
+        return Response(
+            content=str(exc),
+            status_code=504,
+            media_type="text/plain",
+            headers={"Cache-Control": "no-store"},
+        )
+    except CompilerUnavailableError as exc:
+        return Response(
+            content=str(exc),
+            status_code=503,
+            media_type="text/plain",
+            headers={"Retry-After": "5", "Cache-Control": "no-store"},
+        )
+
+
+@app.post("/data")
+async def compile_data(request: Request, target: str = "main.tex") -> Response:
+    _verify_secret(request)
+    latex_source = await _extract_latex_source(
+        request, target=os.path.basename(target) or "main.tex"
+    )
+    return await _handle_compile(latex_source)
 
 
 @app.post("/compile")
 async def compile_raw(request: Request) -> Response:
     _verify_secret(request)
     latex_source = await _extract_latex_source(request)
-    try:
-        pdf_bytes, duration_ms, cache_status = await _compile_with_queue(latex_source)
-        return _pdf_response(pdf_bytes, duration_ms, cache_status)
-    except CompileSyntaxError as exc:
-        return Response(content=exc.log or "LaTeX compilation failed.", status_code=422, media_type="text/plain")
-    except CompileTimeoutError as exc:
-        return Response(content=str(exc), status_code=504, media_type="text/plain")
+    return await _handle_compile(latex_source)
