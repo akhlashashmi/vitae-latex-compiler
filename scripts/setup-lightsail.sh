@@ -45,6 +45,7 @@ apt-get install -y --no-install-recommends \
   texlive-latex-base \
   texlive-latex-recommended \
   texlive-fonts-recommended \
+  texlive-fonts-extra \
   texlive-latex-extra \
   curl \
   ca-certificates \
