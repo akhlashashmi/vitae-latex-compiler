@@ -1,0 +1,10 @@
+[project]
+name = "vitae-latex-compiler"
+version = "2.0.0"
+description = "Lightweight, sandboxed uv Python + pdflatex microservice for Vitae Resume Studio"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+]
