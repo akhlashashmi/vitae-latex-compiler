@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+import shutil
 import tarfile
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ import main as compiler_app  # noqa: E402
 
 VALID_TEX = r"\documentclass{article}\begin{document}Hello Vitae\end{document}"
 FAKE_PDF = b"%PDF-1.4\n%fake-pdf-body\n%%EOF"
+HAS_PDFLATEX = shutil.which("pdflatex") is not None
 
 
 def _make_tar_bytes(files: dict[str, bytes], symlinks: dict[str, str] | None = None) -> bytes:
@@ -36,15 +38,16 @@ def _make_tar_bytes(files: dict[str, bytes], symlinks: dict[str, str] | None = N
 def reset_state(monkeypatch):
     compiler_app.pdf_cache.clear()
     compiler_app.in_flight.clear()
+    compiler_app.active_procs.clear()
     compiler_app.active_compiles = 0
     compiler_app.waiting_requests = 0
     monkeypatch.setattr(compiler_app, "COMPILER_SECRET", "test-secret-token")
     monkeypatch.setattr(compiler_app, "ALLOW_INSECURE_LOCAL", False)
     monkeypatch.setattr(compiler_app, "MAX_CONCURRENT_COMPILES", 2)
     monkeypatch.setattr(compiler_app, "MAX_WAITING_REQUESTS", 8)
-    monkeypatch.setattr(
-        compiler_app, "compile_semaphore", asyncio.Semaphore(2)
-    )
+    monkeypatch.setattr(compiler_app, "QUEUE_WAIT_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(compiler_app, "COMPILE_TIMEOUT_S", 15.0)
+    monkeypatch.setattr(compiler_app, "compile_semaphore", asyncio.Semaphore(2))
 
 
 @pytest.mark.anyio
@@ -52,11 +55,30 @@ async def test_health_endpoint():
     transport = httpx.ASGITransport(app=compiler_app.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         res = await client.get("/health")
-    assert res.status_code == 200
     data = res.json()
-    assert data["status"] == "ok"
+    assert data["service"] == "vitae-latex-compiler"
     assert data["engine"] == "pdflatex"
     assert data["maxConcurrent"] == 2
+    if HAS_PDFLATEX:
+        assert res.status_code == 200
+        assert data["status"] == "ok"
+        assert data["pdflatexAvailable"] is True
+        assert data["tempRootWritable"] is True
+    else:
+        assert res.status_code == 503
+        assert data["status"] == "degraded"
+
+
+@pytest.mark.anyio
+async def test_health_degraded_when_pdflatex_missing():
+    with patch.object(compiler_app.shutil, "which", return_value=None):
+        transport = httpx.ASGITransport(app=compiler_app.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.get("/health")
+    assert res.status_code == 503
+    data = res.json()
+    assert data["status"] == "degraded"
+    assert data["pdflatexAvailable"] is False
 
 
 @pytest.mark.anyio
@@ -134,6 +156,31 @@ async def test_rejects_symlinks_in_tar_and_invalid_latex():
 
 
 @pytest.mark.anyio
+async def test_rejects_oversized_chunked_and_multipart_uploads(monkeypatch):
+    monkeypatch.setattr(compiler_app, "MAX_UPLOAD_BYTES", 1024)
+
+    async def oversized_stream():
+        for _ in range(10):
+            yield b"a" * 256
+
+    transport = httpx.ASGITransport(app=compiler_app.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res_chunked = await client.post(
+            "/compile",
+            headers={"X-Compiler-Secret": "test-secret-token"},
+            content=oversized_stream(),
+        )
+        assert res_chunked.status_code == 413
+
+        res_multi = await client.post(
+            "/data",
+            headers={"X-Compiler-Secret": "test-secret-token"},
+            files={"file": ("big.tex", b"x" * 2048, "text/plain")},
+        )
+        assert res_multi.status_code == 413
+
+
+@pytest.mark.anyio
 async def test_syntax_error_timeout_and_missing_binary():
     transport = httpx.ASGITransport(app=compiler_app.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -206,6 +253,59 @@ async def test_inflight_deduplication_coalesces_identical_requests():
 
 
 @pytest.mark.anyio
+async def test_leader_disconnect_does_not_abort_follower():
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def controlled_pdflatex(_: str) -> bytes:
+        started.set()
+        await proceed.wait()
+        return FAKE_PDF
+
+    with patch.object(compiler_app, "_run_pdflatex", side_effect=controlled_pdflatex):
+        leader = asyncio.create_task(compiler_app._compile_with_queue(VALID_TEX))
+        await started.wait()
+
+        follower = asyncio.create_task(compiler_app._compile_with_queue(VALID_TEX))
+        await asyncio.sleep(0.02)
+
+        # Leader disconnects; follower must still succeed
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        proceed.set()
+        pdf_bytes, _, cache_status = await follower
+        assert pdf_bytes == FAKE_PDF
+        assert cache_status == "HIT-INFLIGHT"
+
+
+@pytest.mark.anyio
+async def test_abandoned_job_cancels_underlying_compile():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_pdflatex(_: str) -> bytes:
+        started.set()
+        try:
+            await asyncio.sleep(10)
+            return FAKE_PDF
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with patch.object(compiler_app, "_run_pdflatex", side_effect=hanging_pdflatex):
+        leader = asyncio.create_task(compiler_app._compile_with_queue(VALID_TEX + " % abandon"))
+        await started.wait()
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        assert compiler_app.active_compiles == 0
+        assert compiler_app.in_flight == {}
+
+
+@pytest.mark.anyio
 async def test_bounded_queue_returns_503_backpressure_when_saturated(monkeypatch):
     monkeypatch.setattr(compiler_app, "MAX_CONCURRENT_COMPILES", 2)
     monkeypatch.setattr(compiler_app, "MAX_WAITING_REQUESTS", 2)
@@ -235,3 +335,71 @@ async def test_bounded_queue_returns_503_backpressure_when_saturated(monkeypatch
     for r in responses:
         if r.status_code == 503:
             assert r.headers.get("retry-after") == "2"
+
+
+def test_sanitized_env_strips_secrets(tmp_path):
+    env = compiler_app._build_sanitized_env(str(tmp_path))
+    assert "LATEX_COMPILER_SECRET" not in env
+    assert env["openin_any"] == "p"
+    assert env["openout_any"] == "p"
+    assert env["HOME"] == str(tmp_path)
+    assert os.path.isdir(env["TEXMFVAR"])
+
+
+def test_read_tail_text_handles_large_log(tmp_path):
+    log_file = tmp_path / "main.log"
+    log_file.write_bytes(b"x" * 200_000 + b"FINAL_ERROR_LINE")
+    tail = compiler_app._read_tail_text(str(log_file), 3500)
+    assert len(tail) == 3500
+    assert tail.endswith("FINAL_ERROR_LINE")
+
+
+def test_cleanup_stale_job_dirs(tmp_path):
+    stale = tmp_path / "job_old123"
+    stale.mkdir()
+    (stale / "main.tex").write_text("stale")
+    keep = tmp_path / "other_dir"
+    keep.mkdir()
+
+    removed = compiler_app._cleanup_stale_job_dirs(str(tmp_path))
+    assert removed == 1
+    assert not stale.exists()
+    assert keep.exists()
+
+
+@pytest.mark.skipif(not HAS_PDFLATEX, reason="pdflatex not installed")
+@pytest.mark.anyio
+async def test_real_pdflatex_compile_and_sandbox():
+    # 1. Real compile with cross-reference triggering 2nd pass
+    tex_with_ref = (
+        r"\documentclass{article}"
+        r"\begin{document}"
+        r"See section~\ref{sec:intro}."
+        r"\section{Intro}\label{sec:intro}"
+        r"Hello Vitae."
+        r"\end{document}"
+    )
+    transport = httpx.ASGITransport(app=compiler_app.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/compile",
+            headers={"X-Compiler-Secret": "test-secret-token"},
+            content=tex_with_ref,
+        )
+        assert res.status_code == 200
+        assert res.content.startswith(b"%PDF-")
+
+        # 2. Sandbox blocks reading /etc/passwd via openin_any=p
+        malicious_tex = (
+            r"\documentclass{article}"
+            r"\begin{document}"
+            r"\input{/etc/passwd}"
+            r"\end{document}"
+        )
+        res_blocked = await client.post(
+            "/compile",
+            headers={"X-Compiler-Secret": "test-secret-token"},
+            content=malicious_tex,
+        )
+        assert res_blocked.status_code == 422
+        assert "root:" not in res_blocked.text

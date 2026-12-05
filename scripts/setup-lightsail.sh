@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent setup script for Ubuntu 22.04/24.04 on Amazon Lightsail (512 MB RAM / 2 vCPUs / 20 GB SSD).
+# Idempotent setup & deploy script for Ubuntu 22.04/24.04 on Amazon Lightsail (512 MB RAM / 2 vCPUs / 20 GB SSD).
 # Installs:
 #   - 2 GB swapfile (OOM protection)
-#   - Minimal TeX Live (pdflatex + moderncv + resume packages, no docs/src bloat)
-#   - uv + Python FastAPI/Uvicorn service under dedicated non-root user `vitae-compiler`
-#   - systemd service bound strictly to 127.0.0.1:8080
+#   - Targeted TeX Live (pdflatex + moderncv + resume packages/fonts, no docs/src bloat)
+#   - uv + pinned Python FastAPI/Uvicorn service under dedicated non-root user `vitae-compiler`
+#   - Hardened systemd service bound strictly to 127.0.0.1:8080
 #   - ufw + fail2ban SSH hardening
 #
 # Run as root or with sudo:
-#   sudo bash setup-lightsail.sh
+#   sudo bash scripts/setup-lightsail.sh
 
 if [[ $EUID -ne 0 ]]; then
   echo "Please run as root: sudo bash $0"
@@ -38,11 +38,16 @@ if ! grep -q "^vm.swappiness=" /etc/sysctl.conf; then
   echo "vm.swappiness=10" >> /etc/sysctl.conf
 fi
 
-echo "[2/7] Installing complete TeX Live suite (pdflatex + all packages/fonts) + security tools..."
+echo "[2/7] Installing targeted TeX Live packages (pdflatex + moderncv + resume fonts) + security tools..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
-  texlive-full \
+  texlive-latex-base \
+  texlive-latex-recommended \
+  texlive-latex-extra \
+  texlive-fonts-recommended \
+  texlive-fonts-extra \
+  lmodern \
   curl \
   ca-certificates \
   ufw \
@@ -62,11 +67,15 @@ echo "[5/7] Deploying application to ${APP_DIR}..."
 mkdir -p "${APP_DIR}"
 cp "${SOURCE_DIR}/pyproject.toml" "${APP_DIR}/pyproject.toml"
 cp "${SOURCE_DIR}/main.py" "${APP_DIR}/main.py"
+UV_SYNC_FLAGS=(--no-dev)
+if [[ -f "${SOURCE_DIR}/uv.lock" ]]; then
+  cp "${SOURCE_DIR}/uv.lock" "${APP_DIR}/uv.lock"
+  UV_SYNC_FLAGS+=(--frozen)
+fi
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}"
 
-su -s /bin/bash "${SERVICE_USER}" -c "cd '${APP_DIR}' && uv sync --no-dev" || {
-  # Fallback if HOME is not writable for uv cache
-  UV_CACHE_DIR="/tmp/uv-cache-${SERVICE_USER}" uv sync --project "${APP_DIR}" --no-dev
+su -s /bin/bash "${SERVICE_USER}" -c "cd '${APP_DIR}' && UV_CACHE_DIR='/tmp/uv-cache-${SERVICE_USER}' uv sync ${UV_SYNC_FLAGS[*]}" || {
+  UV_CACHE_DIR="/tmp/uv-cache-${SERVICE_USER}" uv sync --project "${APP_DIR}" "${UV_SYNC_FLAGS[@]}"
   chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}"
 }
 
@@ -75,11 +84,13 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   SECRET="$(openssl rand -hex 32)"
   cat > "${ENV_FILE}" <<EOF
 LATEX_COMPILER_SECRET=${SECRET}
-MAX_CONCURRENT_COMPILES=2
-MAX_WAITING_REQUESTS=8
-QUEUE_WAIT_TIMEOUT_S=10.0
-COMPILE_TIMEOUT_S=15.0
-MAX_CACHE_ENTRIES=20
+MAX_CONCURRENT_COMPILES=1
+MAX_WAITING_REQUESTS=12
+QUEUE_WAIT_TIMEOUT_S=22.0
+COMPILE_TIMEOUT_S=25.0
+MAX_COMPILE_PASSES=2
+MAX_CACHE_ENTRIES=30
+MAX_SUBPROCESS_FSIZE_BYTES=33554432
 EOF
   chmod 600 "${ENV_FILE}"
   chown "${SERVICE_USER}:${SERVICE_USER}" "${ENV_FILE}"
@@ -105,21 +116,30 @@ EnvironmentFile=${ENV_FILE}
 ExecStart=${APP_DIR}/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8080 --workers 1 --log-level warning
 Restart=always
 RestartSec=2
+TimeoutStopSec=20
 
-# Hardening & 512 MB RAM protection
+# Hardening & 512 MB RAM protection (throttle into swap before hard OOM kill)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/dev/shm
-MemoryMax=380M
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/tmp /dev/shm
+MemoryHigh=380M
+MemoryMax=480M
+MemorySwapMax=1536M
+TasksMax=64
+LimitNOFILE=1024
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now vitae-compiler.service
+systemctl enable vitae-compiler.service
+systemctl restart vitae-compiler.service
 
 echo "[7/7] Configuring UFW firewall (SSH only; HTTP stays bound to 127.0.0.1)..."
 ufw default deny incoming
@@ -128,8 +148,14 @@ ufw allow OpenSSH
 ufw --force enable
 systemctl enable --now fail2ban
 
-echo "Setup complete! Local health check:"
-curl -s http://127.0.0.1:8080/health || true
+echo "Setup complete! Waiting for local health check..."
+for _ in $(seq 1 10); do
+  if curl -fsS http://127.0.0.1:8080/health; then
+    echo ""
+    break
+  fi
+  sleep 1
+done
 echo ""
 echo "Next steps:"
 echo "  1. Close ports 80, 443, and 8080 in the AWS Lightsail Networking Firewall."
