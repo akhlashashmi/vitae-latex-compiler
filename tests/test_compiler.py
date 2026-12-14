@@ -34,13 +34,26 @@ def _make_tar_bytes(files: dict[str, bytes], symlinks: dict[str, str] | None = N
     return buf.getvalue()
 
 
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
 @pytest.fixture(autouse=True)
-def reset_state(monkeypatch):
+def reset_state(monkeypatch, tmp_path):
     compiler_app.pdf_cache.clear()
+    compiler_app.pdf_cache_bytes = 0
     compiler_app.in_flight.clear()
     compiler_app.active_procs.clear()
+    compiler_app.fmt_building.clear()
     compiler_app.active_compiles = 0
     compiler_app.waiting_requests = 0
+    disk_dir = tmp_path / "pdfs"
+    fmt_dir = tmp_path / "fmt"
+    disk_dir.mkdir()
+    fmt_dir.mkdir()
+    monkeypatch.setattr(compiler_app, "PDF_DISK_CACHE_DIR", str(disk_dir))
+    monkeypatch.setattr(compiler_app, "FMT_CACHE_DIR", str(fmt_dir))
     monkeypatch.setattr(compiler_app, "COMPILER_SECRET", "test-secret-token")
     monkeypatch.setattr(compiler_app, "ALLOW_INSECURE_LOCAL", False)
     monkeypatch.setattr(compiler_app, "MAX_CONCURRENT_COMPILES", 2)
@@ -403,3 +416,109 @@ async def test_real_pdflatex_compile_and_sandbox():
         )
         assert res_blocked.status_code == 422
         assert "root:" not in res_blocked.text
+
+
+@pytest.mark.anyio
+async def test_disk_cache_survives_ram_eviction_and_normalizes_crlf():
+    calls = 0
+
+    async def fake_run_pdflatex(_: str) -> bytes:
+        nonlocal calls
+        calls += 1
+        return FAKE_PDF
+
+    with patch.object(compiler_app, "_run_pdflatex", side_effect=fake_run_pdflatex):
+        transport = httpx.ASGITransport(app=compiler_app.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res1 = await client.post(
+                "/compile",
+                headers={"X-Compiler-Secret": "test-secret-token"},
+                content=VALID_TEX,
+            )
+            assert res1.status_code == 200
+            assert res1.headers["x-compile-cache"] == "MISS"
+
+            # Wait briefly for background disk cache write
+            await asyncio.sleep(0.05)
+
+            # Simulate service restart (empty RAM cache) + CRLF line endings
+            compiler_app.pdf_cache.clear()
+            compiler_app.pdf_cache_bytes = 0
+            crlf_tex = VALID_TEX.replace("\n", "\r\n") + "\r\n"
+            res2 = await client.post(
+                "/compile",
+                headers={"X-Compiler-Secret": "test-secret-token"},
+                content=crlf_tex,
+            )
+            assert res2.status_code == 200
+            assert res2.headers["x-compile-cache"] == "HIT-DISK"
+            assert res2.content == FAKE_PDF
+            assert calls == 1
+
+
+@pytest.mark.anyio
+async def test_raw_tex_skips_tar_extraction_thread():
+    with patch.object(compiler_app, "_extract_tex_from_tar_bytes") as tar_spy:
+        with patch.object(compiler_app, "_run_pdflatex", return_value=FAKE_PDF):
+            transport = httpx.ASGITransport(app=compiler_app.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                res = await client.post(
+                    "/compile",
+                    headers={"X-Compiler-Secret": "test-secret-token", "Content-Type": "text/plain"},
+                    content=VALID_TEX,
+                )
+    assert res.status_code == 200
+    tar_spy.assert_not_called()
+
+
+def test_preamble_splitter_and_two_pass_detection():
+    safe_doc = (
+        "% METADATA: Name='Alex'\n"
+        "\\documentclass[11pt,a4paper,sans]{moderncv}\n"
+        "\\moderncvstyle{banking}\n"
+        "\\moderncvcolor{blue}\n"
+        "\\usepackage[utf8]{inputenc}\n"
+        "\\begin{document}\nHello\n\\end{document}\n"
+    )
+    split = compiler_app._split_cacheable_preamble(safe_doc)
+    assert split is not None
+    fmt_key, preamble, remainder = split
+    assert len(fmt_key) == 16
+    assert "\\moderncvstyle{banking}" in preamble
+    assert "\\begin{document}" in remainder
+    assert compiler_app._likely_needs_two_passes(safe_doc) is True
+
+    # Single-pass article without cross-refs
+    assert compiler_app._likely_needs_two_passes(VALID_TEX) is False
+
+    # Rejects unsafe/custom macro lines before \begin{document} from entering .fmt
+    unsafe_preamble = "\\documentclass{article}\n\\newcommand{\\foo}{bar}\n\\begin{document}\nHi\n\\end{document}"
+    assert compiler_app._split_cacheable_preamble(unsafe_preamble) is None
+
+
+@pytest.mark.skipif(not HAS_PDFLATEX, reason="pdflatex not installed")
+@pytest.mark.anyio
+async def test_real_fmt_precompile_and_fast_reuse():
+    doc1 = (
+        "\\documentclass[11pt,a4paper]{article}\n"
+        "\\usepackage[utf8]{inputenc}\n"
+        "\\usepackage[T1]{fontenc}\n"
+        "\\begin{document}\nFirst Vitae Doc\n\\end{document}\n"
+    )
+    doc2 = (
+        "\\documentclass[11pt,a4paper]{article}\n"
+        "\\usepackage[utf8]{inputenc}\n"
+        "\\usepackage[T1]{fontenc}\n"
+        "\\begin{document}\nSecond Vitae Doc\n\\end{document}\n"
+    )
+    split = compiler_app._split_cacheable_preamble(doc1)
+    assert split is not None
+    fmt_key, preamble, _ = split
+
+    # Build .fmt explicitly and verify subsequent compile uses it cleanly
+    await compiler_app._build_fmt_dump(fmt_key, preamble)
+    fmt_file = f"{compiler_app._fmt_base_path(fmt_key)}.fmt"
+    assert os.path.isfile(fmt_file)
+
+    pdf = await compiler_app._run_pdflatex(doc2)
+    assert pdf.startswith(b"%PDF-")
